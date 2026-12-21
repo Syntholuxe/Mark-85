@@ -26,7 +26,7 @@ def name() -> str:
 
 
 def mark() -> str:
-    return "Mark LVIII"
+    return "Mark 85"
 
 
 def relay() -> dict:

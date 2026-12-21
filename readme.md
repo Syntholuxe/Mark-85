@@ -1,4 +1,4 @@
-# ⚙️ MARK LVIII (58)
+# ⚙️ MARK 85
 ### The Ultimate Cross-Platform Personal AI Assistant — By FatihMakes
 
 > 📺 **[Watch the full setup video on YouTube](https://www.youtube.com/@FatihMakes)**
@@ -10,7 +10,7 @@ A real-time voice AI that can hear, see, speak, and control your computer — on
 ## ✨ Overview
 
 Mark LVII gave the assistant work that carries on while you are not watching.
-**Mark LVIII makes it pick the right thing, look the part, and take the plugins
+**Mark 85 makes it pick the right thing, look the part, and take the plugins
 built for the Academy as they are.**
 
 It **reaches for the right tool**. A bench of 110 real requests in seven languages,
@@ -40,15 +40,15 @@ seen you, with your own **PIN** as the way back in.
 
 ---
 
-## 🆕 What's New in Mark LVIII
+## 🆕 What's New in Mark 85
 
 ### 🎯 The right tool, measured
 
 | Model: `gemini-3.1-flash-live-preview` | Right tool |
 |---|---|
 | Mark LVII, as members have it | 80 / 89 (90 %) |
-| Mark LVIII, no plugins | 89 / 89 and 88 / 89 (two runs) |
-| Mark LVIII + 28 Academy plugins | core 88 / 89 · plugin requests 31 / 31 |
+| Mark 85, no plugins | 89 / 89 and 88 / 89 (two runs) |
+| Mark 85 + 28 Academy plugins | core 88 / 89 · plugin requests 31 / 31 |
 
 The remaining single misses were right in every other run. What was wrong, and
 what it does now:
@@ -920,8 +920,8 @@ It is held in memory only, deliberately: writing it to disk would make a fresh l
 ## ⚡ Quick Start
 
 ```bash
-git clone https://github.com/FatihMakes/Mark-LVIII.git
-cd Mark-LVIII
+git clone https://github.com/Syntholuxe/Mark-85.git
+cd Mark-85
 python setup.py        # installs deps for YOUR OS + the browser automation engine
 python main.py
 ```
@@ -957,7 +957,7 @@ python main.py
 ## 🗂️ Project Structure
 
 ```
-Mark LVIII/
+Mark-85/
 ├── main.py                   # Core loop — Gemini Live session, audio I/O, viseme extraction, tool dispatch
 ├── ui.py                     # JarvisUI — what main.py builds and plugins receive as `player`;
 │                             #   re-exports every name the old single-file ui.py defined

@@ -656,7 +656,7 @@ class HudCanvas(QWidget):
                 fs = max(8.0, min(11.0, r * 0.034))
                 name = str(self._assistant_name or "").upper()[:18]
                 arc_text(c, " ".join(name), rr, -90.0, fs, with_alpha(C.WHITE, 0.85))
-                arc_text(c, "MARK  LVIII", rr, 90.0, fs * 0.85, with_alpha(main, 0.6), bottom=True)
+                arc_text(c, "MARK  85", rr, 90.0, fs * 0.85, with_alpha(main, 0.6), bottom=True)
             if net and r > 120 and b >= 1.0:
                 p.setFont(px_font(9, mono=True))
                 p.setPen(QPen(with_alpha(main, 0.65)))
