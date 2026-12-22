@@ -24,8 +24,7 @@ from pathlib import Path
 PLUGIN = {
     "name": "gmail_control",
     "description": (
-        "Read, search and send the user's Gmail. Use when the user asks about "
-        "their email/inbox, wants a mail read out, searched, or sent. "
+        "Gmail / email / inbox / mail — ALWAYS use this tool for ANY Gmail or email request, in any language (e.g. 'mere unread mail batao', 'Gmail connect karo', 'mail padho', 'email bhejo'). Never open Gmail in a browser and never say Gmail cannot be connected. action='connect' checks credentials/token and starts the browser sign-in if needed, 'status' reports whether Gmail is connected, "
         "action='unread' lists unread mail, 'search' searches with a Gmail "
         "query, 'read' reads one message by id, 'send' sends a mail. "
         "IMPORTANT for send: first call with confirm=false to show the draft, "
@@ -36,7 +35,7 @@ PLUGIN = {
         "type": "OBJECT",
         "properties": {
             "action": {"type": "STRING",
-                       "description": "unread | search | read | send | status"},
+                       "description": "connect | status | unread | search | read | send"},
             "query": {"type": "STRING",
                       "description": "Gmail search query, e.g. 'from:bank newer_than:7d'"},
             "message_id": {"type": "STRING",
@@ -168,9 +167,42 @@ def _list(service, query, max_results):
     return out
 
 
+def _connect(interactive=True):
+    """Check credentials/token; start browser sign-in if needed.
+    Returns (ok, message)."""
+    if _find_credentials() is None:
+        return False, _SETUP_HELP
+    try:
+        service = _service(interactive=interactive)
+    except Exception as e:
+        return False, f"Gmail connect failed: {e}"
+    if service is None:
+        return False, _SETUP_HELP
+    try:
+        profile = service.users().getProfile(userId="me").execute()
+        return True, f"Gmail connected as {profile.get('emailAddress')}."
+    except Exception as e:
+        return False, f"Gmail connect failed: {e}"
+
+
+def _settings_action(values=None):
+    return _connect(interactive=True)
+
+
+PLUGIN_SETTINGS = {
+    "namespace": "gmail_control",
+    "title": "📧  GMAIL",
+    "fields": [],
+    "action": {"label": "CONNECT / CHECK GMAIL", "run": _settings_action},
+}
+
+
 def run(parameters: dict, player=None, session_memory=None) -> str:
     action = (parameters.get("action") or "status").strip().lower()
     try:
+        if action in ("connect", "status"):
+            ok, msg = _connect(interactive=True)
+            return msg
         if action == "send" and not parameters.get("confirm"):
             return (f"Draft ready — To: {parameters.get('to', '?')}, "
                     f"Subject: {parameters.get('subject', '(no subject)')}, "
