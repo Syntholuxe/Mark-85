@@ -4,9 +4,9 @@ Gmail control for JARVIS (Mark 85) — read, search and send mail by voice.
 SETUP (one time, on your own PC — never share the secret with anyone):
     1. Google Cloud Console -> APIs & Services -> enable "Gmail API".
     2. Credentials -> Create OAuth client ID -> Application type: Desktop app.
-    3. Download the JSON, rename it to  credentials.json
-       and put it in the  config/  folder of this project:
-           Mark-85/config/credentials.json
+    3. Copy  config/credentials.example.json  to  config/credentials.json
+       and fill in your own client_id and client_secret in the copy
+       (or download the JSON from Google Cloud and save it there instead).
     4. Run once from a terminal to connect your account:
            python plugins/gmail_control.py
        A browser opens, you sign in and allow access. A token file
@@ -56,6 +56,7 @@ PLUGIN = {
 _BASE = Path(__file__).resolve().parent.parent
 _CONFIG = _BASE / "config"
 _CREDENTIALS = _CONFIG / "credentials.json"
+_EXAMPLE = _CONFIG / "credentials.example.json"
 _TOKEN = _CONFIG / "token_gmail.json"
 _SCOPES = [
     "https://www.googleapis.com/auth/gmail.readonly",
@@ -63,14 +64,43 @@ _SCOPES = [
 ]
 
 _SETUP_HELP = (
-    "Gmail is not connected yet. Put the downloaded Google credentials file "
-    "at config/credentials.json, then run: python plugins/gmail_control.py "
-    "and sign in once in the browser."
+    "Gmail is not connected yet. Open config/credentials.json and fill in "
+    "your Google client_id and client_secret, then run: "
+    "python plugins/gmail_control.py and sign in once in the browser."
 )
 
 
-def _find_credentials():
+def _ensure_credentials_file():
+    """Create config/credentials.json from the example template if missing,
+    so the user only has to fill in client_id and client_secret.
+    Returns True if the file now exists."""
     if _CREDENTIALS.exists():
+        return True
+    if _EXAMPLE.exists():
+        import shutil
+        _CONFIG.mkdir(exist_ok=True)
+        shutil.copyfile(_EXAMPLE, _CREDENTIALS)
+        return True
+    return False
+
+
+def _credentials_filled():
+    """True only when credentials.json holds real values, not placeholders."""
+    import json
+    try:
+        data = json.loads(_CREDENTIALS.read_text(encoding="utf-8"))
+        installed = data.get("installed") or data.get("web") or {}
+        cid = str(installed.get("client_id") or "")
+        secret = str(installed.get("client_secret") or "")
+        return bool(cid and secret
+                    and "YAHAN" not in cid and "YAHAN" not in secret)
+    except Exception:
+        return False
+
+
+def _find_credentials():
+    _ensure_credentials_file()
+    if _CREDENTIALS.exists() and _credentials_filled():
         return _CREDENTIALS
     for p in sorted(_CONFIG.glob("client_secret*.json")):
         return p
@@ -146,6 +176,8 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
                     f"Subject: {parameters.get('subject', '(no subject)')}, "
                     f"Body: {parameters.get('body', '')}. "
                     "Ask the user to confirm before sending.")
+        if not _TOKEN.exists() and _find_credentials() is None:
+            return _SETUP_HELP
         service = _service()
         if service is None:
             return _SETUP_HELP
@@ -191,7 +223,7 @@ if __name__ == "__main__":
     # One-time connect + test:  python plugins/gmail_control.py
     if _find_credentials() is None and not _TOKEN.exists():
         print(_SETUP_HELP)
-        print("Expected file:", _CREDENTIALS)
+        print("File ready hai, bas ID-secret bharna hai:", _CREDENTIALS)
         raise SystemExit(1)
     svc = _service(interactive=True)
     if svc is None:

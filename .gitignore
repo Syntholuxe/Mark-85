@@ -18,6 +18,7 @@ config/token_gmail.json
 **/client_secret*.json
 config/credentials.json
 *credentials*.json
+!config/credentials.example.json
 .env
 .env.*
 
