@@ -242,7 +242,7 @@ def _all_ids(service, query):
 def _sender_counts(service, ids):
     """Company/sender-wise counts for all ids, batch metadata fetch."""
     from collections import Counter
-    counts, examples = Counter(), {}
+    counts, examples, types = Counter(), {}, {}
     def note(mid, msg):
         frm = _header(msg, "From") or "Unknown sender"
         # "Apna <x@apna.co>" -> Apna ; bare email -> domain/company part
@@ -251,6 +251,15 @@ def _sender_counts(service, ids):
             name = frm.split("@")[-1].strip(" >").split(".")[0].title()
         counts[name or frm] += 1
         examples.setdefault(name or frm, _header(msg, "Subject"))
+        subj = _header(msg, "Subject").lower()
+        kind = ("OTP/verification" if any(k in subj for k in
+                ("otp", "verification", "verify", "code", "login"))
+                else "promotion/offer" if any(k in subj for k in
+                ("offer", "sale", "discount", "% off", "deal", "promo"))
+                else "alert/update" if any(k in subj for k in
+                ("alert", "update", "statement", "receipt", "order"))
+                else "other")
+        types.setdefault(name or frm, Counter())[kind] += 1
     # Batch in chunks of 100; fall back to sequential gets.
     for i in range(0, len(ids), 100):
         chunk = ids[i:i+100]
@@ -281,7 +290,7 @@ def _sender_counts(service, ids):
                         note(mid, msg)
                     except Exception:
                         counts["Unknown sender"] += 1
-    return counts, examples
+    return counts, examples, types
 
 def _save_preview(query, ids):
     import json, time
@@ -317,12 +326,13 @@ def _trash_preview(service, parameters):
         query = q
     if not ids:
         return "Us search mein koi mail nahi mila, delete karne ko kuch nahi hai."
-    counts, examples = _sender_counts(service, ids)
+    counts, examples, types = _sender_counts(service, ids)
     _save_preview(query, ids)
     lines = []
     for name, c in counts.most_common(15):
         ex = f" (jaise: {examples[name][:60]})" if examples.get(name) else ""
-        lines.append(f"- {name}: {c} mail{ex}")
+        t = ", ".join(f"{k} {v}" for k, v in types[name].most_common())
+        lines.append(f"- {name}: {c} mail ({t}){ex}")
     rest = sum(counts.values()) - sum(c for _, c in counts.most_common(15))
     if rest > 0:
         lines.append(f"- Baaki sab sender milakar: {rest} mail")
