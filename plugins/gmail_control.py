@@ -1,5 +1,11 @@
 """
-Gmail control for JARVIS (Mark 85) — read, search and send mail by voice.
+Gmail control for JARVIS (Mark 85) — read, search, send and trash mail by voice.
+
+Full mailbox access (gmail.modify: read, send, labels, trash — everything
+except permanent delete), but destructive actions are never autonomous:
+mail is moved to Trash only when the user explicitly asks, only after a
+preview list is shown and the user confirms aloud. Trash is not permanent
+delete — Gmail keeps trashed mail for 30 days and it can be restored.
 
 SETUP (one time, on your own PC — never share the secret with anyone):
     1. Google Cloud Console -> APIs & Services -> enable "Gmail API".
@@ -24,29 +30,33 @@ from pathlib import Path
 PLUGIN = {
     "name": "gmail_control",
     "description": (
-        "Gmail / email / inbox / mail — ALWAYS use this tool for ANY Gmail or email request, in any language (e.g. 'mere unread mail batao', 'Gmail connect karo', 'mail padho', 'email bhejo'). Never open Gmail in a browser and never say Gmail cannot be connected. action='connect' checks credentials/token and starts the browser sign-in if needed, 'status' reports whether Gmail is connected, "
+        "Gmail / email / inbox / mail — ALWAYS use this tool for ANY Gmail or email request, in any language (e.g. 'mere unread mail batao', 'Gmail connect karo', 'mail padho', 'email bhejo', 'OTP wale mail delete karo', 'promotion mail hata do'). Never open Gmail in a browser and never say Gmail cannot be connected or that mail cannot be deleted — deleting IS supported via action='trash'. action='connect' checks credentials/token and starts the browser sign-in if needed, 'status' reports whether Gmail is connected, "
         "action='unread' lists unread mail, 'search' searches with a Gmail "
-        "query, 'read' reads one message by id, 'send' sends a mail. "
+        "query, 'read' reads one message by id, 'send' sends a mail, "
+        "'trash' moves mail to Trash, 'untrash' restores trashed mail. "
         "IMPORTANT for send: first call with confirm=false to show the draft, "
         "ask the user out loud, and only call again with confirm=true after "
-        "they clearly say yes. Never send without that confirmation."
+        "they clearly say yes. Never send without that confirmation. "
+        "IMPORTANT for trash: ONLY when the user explicitly asks to delete/remove mail — never on your own initiative, never as cleanup you decided yourself. First call action='trash' with confirm=false and a query (e.g. 'OTP', 'category:promotions') or message_id to get a preview list, read that list to the user, ask out loud, and only after they clearly say yes call again with confirm=true and message_ids set to exactly the ids from the preview. Trash is not permanent delete; mail stays in Trash for 30 days."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {"type": "STRING",
-                       "description": "connect | status | unread | search | read | send"},
+                       "description": "connect | status | unread | search | read | send | trash | untrash"},
             "query": {"type": "STRING",
-                      "description": "Gmail search query, e.g. 'from:bank newer_than:7d'"},
+                      "description": "Gmail search query, e.g. 'from:bank newer_than:7d', 'OTP', 'category:promotions'"},
             "message_id": {"type": "STRING",
                            "description": "Message id from a previous list/search"},
+            "message_ids": {"type": "STRING",
+                            "description": "Comma-separated message ids from a trash preview (trash/untrash with confirm=true)"},
             "to": {"type": "STRING", "description": "Recipient email (send)"},
             "subject": {"type": "STRING", "description": "Subject (send)"},
             "body": {"type": "STRING", "description": "Mail body text (send)"},
             "confirm": {"type": "BOOLEAN",
-                        "description": "send only: true ONLY after user confirmed aloud"},
+                        "description": "send/trash: true ONLY after user confirmed aloud; false first to preview"},
             "max_results": {"type": "INTEGER",
-                            "description": "How many mails to list (default 5, max 10)"},
+                            "description": "How many mails to list (default 5, max 10; trash preview default 10, max 20)"},
         },
         "required": ["action"],
     },
@@ -57,10 +67,18 @@ _CONFIG = _BASE / "config"
 _CREDENTIALS = _CONFIG / "credentials.json"
 _EXAMPLE = _CONFIG / "credentials.example.json"
 _TOKEN = _CONFIG / "token_gmail.json"
-_SCOPES = [
-    "https://www.googleapis.com/auth/gmail.readonly",
-    "https://www.googleapis.com/auth/gmail.send",
-]
+# gmail.modify = full mailbox access (read, send, labels, trash/untrash)
+# except permanent delete, which this plugin deliberately never does.
+_MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
+_SCOPES = [_MODIFY_SCOPE]
+
+_RELOGIN_HELP = (
+    "Gmail ka purana login sirf read/send ke liye tha, delete/trash ke liye "
+    "naya access chahiye. Ek baar dobara connect karo: Jarvis ko bolo "
+    "'Gmail connect karo' (browser khulega, Allow kar dena), ya terminal "
+    "mein config/token_gmail.json delete karke chalao: "
+    "python plugins/gmail_control.py"
+)
 
 _SETUP_HELP = (
     "Gmail is not connected yet. Open config/credentials.json and fill in "
@@ -106,17 +124,30 @@ def _find_credentials():
     return None
 
 
+def _token_has_modify():
+    """True only if the saved token was granted gmail.modify. Tokens from
+    before trash support only have readonly+send and must re-login once."""
+    import json
+    try:
+        data = json.loads(_TOKEN.read_text(encoding="utf-8"))
+        granted = data.get("scopes") or []
+        return _MODIFY_SCOPE in granted
+    except Exception:
+        return False
+
+
 def _service(interactive=False):
     """Gmail API service, or None if not connected yet.
 
-    interactive=True may open a browser for the one-time sign-in (only used
-    when run directly from a terminal, never during voice chat)."""
+    interactive=True may open a browser for the one-time sign-in (connect
+    action / terminal run). A token without gmail.modify is treated as
+    not connected so the user re-logins once with the new scope."""
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from googleapiclient.discovery import build
 
     creds = None
-    if _TOKEN.exists():
+    if _TOKEN.exists() and _token_has_modify():
         creds = Credentials.from_authorized_user_file(str(_TOKEN), _SCOPES)
     if creds and creds.expired and creds.refresh_token:
         creds.refresh(Request())
@@ -167,6 +198,101 @@ def _list(service, query, max_results):
     return out
 
 
+def _parse_ids(parameters):
+    ids = []
+    for key in ("message_ids", "message_id"):
+        raw = parameters.get(key)
+        if raw:
+            ids += [i.strip() for i in str(raw).replace(";", ",").split(",")
+                    if i.strip()]
+    # de-dupe, keep order
+    return list(dict.fromkeys(ids))
+
+
+def _preview(service, ids):
+    lines = []
+    for mid in ids:
+        try:
+            msg = service.users().messages().get(
+                userId="me", id=mid, format="metadata",
+                metadataHeaders=["From", "Subject", "Date"]).execute()
+            lines.append(f"[{mid}] From: {_header(msg, 'From')} | "
+                         f"Subject: {_header(msg, 'Subject')} | "
+                         f"{_header(msg, 'Date')}")
+        except Exception as e:
+            lines.append(f"[{mid}] (details nahi mili: {e})")
+    return lines
+
+
+def _trash_preview(service, parameters):
+    """Step 1 of delete: show exactly what would be trashed. Never trashes."""
+    ids = _parse_ids(parameters)
+    total = None
+    if not ids:
+        query = (parameters.get("query") or "").strip()
+        if not query:
+            return ("Kaun se mail delete karne hain? Pehle batao, jaise "
+                    "'OTP wale' ya 'promotion wale', phir main list dikhaunga.")
+        if "in:" not in query and "label:" not in query:
+            query = f"{query} -in:trash -in:spam"
+        n = min(int(parameters.get("max_results") or 10), 20)
+        res = service.users().messages().list(
+            userId="me", q=query, maxResults=n).execute()
+        ids = [ref["id"] for ref in res.get("messages", [])]
+        total = res.get("resultSizeEstimate")
+    if not ids:
+        return "Us search mein koi mail nahi mila, delete karne ko kuch nahi hai."
+    lines = _preview(service, ids)
+    more = ""
+    if total and total > len(ids):
+        more = (f"\nNote: kul lagbhag {total} mail match hue, abhi sirf "
+                f"pehle {len(ids)} dikhaye hain.")
+    return (f"Ye {len(ids)} mail Trash mein jayenge (permanent delete nahi, "
+            f"30 din tak wapas mil sakte hain):\n" + "\n".join(lines) + more +
+            "\nAsk the user out loud to confirm. ONLY after they clearly "
+            "say yes, call trash again with confirm=true and message_ids='"
+            + ",".join(ids) + "'.")
+
+
+def _trash_confirm(service, parameters):
+    """Step 2 of delete: trash exactly the previewed ids. A bare query with
+    confirm=true is refused — preview + spoken confirmation come first."""
+    ids = _parse_ids(parameters)
+    if not ids:
+        return ("Pehle list dikhani padegi. confirm=false se preview lo, "
+                "user ko suna kar haan lo, phir unhi ids ke saath "
+                "confirm=true karo. Bina preview ke delete nahi hoga.")
+    done, failed = 0, []
+    for mid in ids:
+        try:
+            service.users().messages().trash(userId="me", id=mid).execute()
+            done += 1
+        except Exception as e:
+            if "insufficient" in str(e).lower() or "403" in str(e):
+                return _RELOGIN_HELP
+            failed.append(mid)
+    msg = (f"{done} mail Trash mein daal diye. Permanent delete nahi hue, "
+           f"30 din tak Trash se wapas mil sakte hain.")
+    if failed:
+        msg += f" {len(failed)} mail nahi ho paye: {', '.join(failed)}."
+    return msg
+
+
+def _untrash(service, parameters):
+    ids = _parse_ids(parameters)
+    if not ids:
+        return "Kaun sa mail wapas lana hai? Uska id batao."
+    done = 0
+    for mid in ids:
+        try:
+            service.users().messages().untrash(userId="me", id=mid).execute()
+            done += 1
+        except Exception as e:
+            if "insufficient" in str(e).lower() or "403" in str(e):
+                return _RELOGIN_HELP
+    return f"{done} mail Trash se wapas inbox mein aa gaye."
+
+
 def _connect(interactive=True):
     """Check credentials/token; start browser sign-in if needed.
     Returns (ok, message)."""
@@ -177,6 +303,8 @@ def _connect(interactive=True):
     except Exception as e:
         return False, f"Gmail connect failed: {e}"
     if service is None:
+        if _TOKEN.exists() and not _token_has_modify():
+            return False, _RELOGIN_HELP
         return False, _SETUP_HELP
     try:
         profile = service.users().getProfile(userId="me").execute()
@@ -212,7 +340,15 @@ def run(parameters: dict, player=None, session_memory=None) -> str:
             return _SETUP_HELP
         service = _service()
         if service is None:
+            if _TOKEN.exists() and not _token_has_modify():
+                return _RELOGIN_HELP
             return _SETUP_HELP
+        if action == "trash":
+            if parameters.get("confirm"):
+                return _trash_confirm(service, parameters)
+            return _trash_preview(service, parameters)
+        if action == "untrash":
+            return _untrash(service, parameters)
         if action == "status":
             profile = service.users().getProfile(userId="me").execute()
             return (f"Gmail connected as {profile.get('emailAddress')}, "
@@ -264,4 +400,5 @@ if __name__ == "__main__":
         raise SystemExit(1)
     print(run({"action": "status"}))
     print(run({"action": "unread", "max_results": 3}))
-    print("Gmail connected. JARVIS can now read/search/send (send asks first).")
+    print("Gmail connected. JARVIS can now read/search/send/trash "
+          "(send and trash always ask first, trash is never permanent).")
