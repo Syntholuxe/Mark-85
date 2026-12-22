@@ -37,7 +37,7 @@ PLUGIN = {
         "IMPORTANT for send: first call with confirm=false to show the draft, "
         "ask the user out loud, and only call again with confirm=true after "
         "they clearly say yes. Never send without that confirmation. "
-        "IMPORTANT for trash: ONLY when the user explicitly asks to delete/remove mail — never on your own initiative, never as cleanup you decided yourself. First call action='trash' with confirm=false and a query (e.g. 'OTP', 'category:promotions') or message_id to get a preview list, read that list to the user, ask out loud, and only after they clearly say yes call again with confirm=true and message_ids set to exactly the ids from the preview. Trash is not permanent delete; mail stays in Trash for 30 days."
+        "IMPORTANT for trash (BULK, production): ONLY when user explicitly asks delete/remove — never own initiative/cleanup. First call trash confirm=false with query (OTP->'OTP', promotion->'category:promotions'). It analyzes ALL matching mail (100/200/500+, not just 10), returns total + company/sender-wise counts (e.g. Apna app ke itne promotional). Read total and sender counts aloud, ask confirm, ONLY after clear yes call trash confirm=true with SAME query (ids stored from preview, do not invent ids). Then all previewed mail batch-trashed. Trash not permanent; 30 days restore."
     ),
     "parameters": {
         "type": "OBJECT",
@@ -56,7 +56,7 @@ PLUGIN = {
             "confirm": {"type": "BOOLEAN",
                         "description": "send/trash: true ONLY after user confirmed aloud; false first to preview"},
             "max_results": {"type": "INTEGER",
-                            "description": "How many mails to list (default 5, max 10; trash preview default 10, max 20)"},
+                            "description": "List count (default 5 max 10). Trash ignores this: analyzes ALL matches up to 5000"},
         },
         "required": ["action"],
     },
@@ -67,6 +67,8 @@ _CONFIG = _BASE / "config"
 _CREDENTIALS = _CONFIG / "credentials.json"
 _EXAMPLE = _CONFIG / "credentials.example.json"
 _TOKEN = _CONFIG / "token_gmail.json"
+_PREVIEW_STATE = _CONFIG / ".gmail_trash_preview.json"
+_MAX_BULK = 5000
 # gmail.modify = full mailbox access (read, send, labels, trash/untrash)
 # except permanent delete, which this plugin deliberately never does.
 _MODIFY_SCOPE = "https://www.googleapis.com/auth/gmail.modify"
@@ -224,59 +226,150 @@ def _preview(service, ids):
     return lines
 
 
-def _trash_preview(service, parameters):
-    """Step 1 of delete: show exactly what would be trashed. Never trashes."""
-    ids = _parse_ids(parameters)
-    total = None
-    if not ids:
-        query = (parameters.get("query") or "").strip()
-        if not query:
-            return ("Kaun se mail delete karne hain? Pehle batao, jaise "
-                    "'OTP wale' ya 'promotion wale', phir main list dikhaunga.")
-        if "in:" not in query and "label:" not in query:
-            query = f"{query} -in:trash -in:spam"
-        n = min(int(parameters.get("max_results") or 10), 20)
+
+def _all_ids(service, query):
+    ids, token = [], None
+    while len(ids) < _MAX_BULK:
         res = service.users().messages().list(
-            userId="me", q=query, maxResults=n).execute()
-        ids = [ref["id"] for ref in res.get("messages", [])]
-        total = res.get("resultSizeEstimate")
+            userId="me", q=query, maxResults=min(500, _MAX_BULK-len(ids)),
+            pageToken=token).execute()
+        ids += [r["id"] for r in res.get("messages", [])]
+        token = res.get("nextPageToken")
+        if not token:
+            break
+    return ids
+
+def _sender_counts(service, ids):
+    """Company/sender-wise counts for all ids, batch metadata fetch."""
+    from collections import Counter
+    counts, examples = Counter(), {}
+    def note(mid, msg):
+        frm = _header(msg, "From") or "Unknown sender"
+        # "Apna <x@apna.co>" -> Apna ; bare email -> domain/company part
+        name = frm.split("<")[0].strip().strip('"')
+        if not name and "@" in frm:
+            name = frm.split("@")[-1].strip(" >").split(".")[0].title()
+        counts[name or frm] += 1
+        examples.setdefault(name or frm, _header(msg, "Subject"))
+    # Batch in chunks of 100; fall back to sequential gets.
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i+100]
+        try:
+            batch = service.new_batch_http_request()
+            def cb(rid, resp, exc, _c=chunk):
+                if exc is None and resp:
+                    note(rid, resp)
+            for mid in chunk:
+                batch.add(service.users().messages().get(
+                    userId="me", id=mid, format="metadata",
+                    metadataHeaders=["From", "Subject"]),
+                    request_id=mid, callback=cb)
+            batch.execute()
+            if sum(counts.values()) >= i + len(chunk):
+                continue
+            raise RuntimeError("batch incomplete")
+        except Exception:
+            # remove partial counts for this chunk is complex; only
+            # sequential-fetch ids not yet counted is not tracked, so
+            # recount chunk from scratch if batch gave nothing for it.
+            if sum(counts.values()) == i:
+                for mid in chunk:
+                    try:
+                        msg = service.users().messages().get(
+                            userId="me", id=mid, format="metadata",
+                            metadataHeaders=["From", "Subject"]).execute()
+                        note(mid, msg)
+                    except Exception:
+                        counts["Unknown sender"] += 1
+    return counts, examples
+
+def _save_preview(query, ids):
+    import json, time
+    _CONFIG.mkdir(exist_ok=True)
+    _PREVIEW_STATE.write_text(json.dumps(
+        {"query": query, "ids": ids, "ts": time.time()}), encoding="utf-8")
+
+def _load_preview(query):
+    import json, time
+    try:
+        d = json.loads(_PREVIEW_STATE.read_text(encoding="utf-8"))
+        if time.time() - d["ts"] > 900:
+            return []
+        if query and d.get("query") not in (query,):
+            # allow confirm query variants containing preview core
+            if d.get("query", "").replace(" -in:trash -in:spam", "") != query:
+                return []
+        return d.get("ids") or []
+    except Exception:
+        return []
+
+def _trash_preview(service, parameters):
+    """Analyze ALL matching mail: total + sender-wise counts. Never trashes."""
+    ids = _parse_ids(parameters)
+    query = (parameters.get("query") or "").strip()
+    if not ids:
+        if not query:
+            return ("Kaun se mail delete karne hain? Batao jaise 'OTP wale' "
+                    "ya 'promotion wale', phir main analyze karke bataunga.")
+        q = query if ("in:" in query or "label:" in query) else \
+            f"{query} -in:trash -in:spam"
+        ids = _all_ids(service, q)
+        query = q
     if not ids:
         return "Us search mein koi mail nahi mila, delete karne ko kuch nahi hai."
-    lines = _preview(service, ids)
-    more = ""
-    if total and total > len(ids):
-        more = (f"\nNote: kul lagbhag {total} mail match hue, abhi sirf "
-                f"pehle {len(ids)} dikhaye hain.")
-    return (f"Ye {len(ids)} mail Trash mein jayenge (permanent delete nahi, "
-            f"30 din tak wapas mil sakte hain):\n" + "\n".join(lines) + more +
-            "\nAsk the user out loud to confirm. ONLY after they clearly "
-            "say yes, call trash again with confirm=true and message_ids='"
-            + ",".join(ids) + "'.")
-
+    counts, examples = _sender_counts(service, ids)
+    _save_preview(query, ids)
+    lines = []
+    for name, c in counts.most_common(15):
+        ex = f" (jaise: {examples[name][:60]})" if examples.get(name) else ""
+        lines.append(f"- {name}: {c} mail{ex}")
+    rest = sum(counts.values()) - sum(c for _, c in counts.most_common(15))
+    if rest > 0:
+        lines.append(f"- Baaki sab sender milakar: {rest} mail")
+    cap = f" (ek baar mein max {_MAX_BULK})" if len(ids) >= _MAX_BULK else ""
+    return (f"Sir, analyze kar liya. Kul {len(ids)} mail mile{cap}, "
+            f"{len(counts)} sender/company se:\n" + "\n".join(lines) +
+            f"\nYe sab {len(ids)} mail Trash mein jayenge (permanent delete "
+            "nahi, 30 din tak wapas mil sakte hain). Read total and "
+            "sender-wise counts to user, ask out loud 'kya main ye sab "
+            "delete kar dun?' ONLY after clear yes, call trash again with "
+            f"confirm=true and query='{query}' (preview ids stored, "
+            "message_ids mat bhejo).")
 
 def _trash_confirm(service, parameters):
-    """Step 2 of delete: trash exactly the previewed ids. A bare query with
-    confirm=true is refused — preview + spoken confirmation come first."""
-    ids = _parse_ids(parameters)
+    """Batch-trash exactly the previewed ids. No preview = refused."""
+    ids = _parse_ids(parameters) or _load_preview(
+        (parameters.get("query") or "").strip())
     if not ids:
-        return ("Pehle list dikhani padegi. confirm=false se preview lo, "
-                "user ko suna kar haan lo, phir unhi ids ke saath "
-                "confirm=true karo. Bina preview ke delete nahi hoga.")
-    done, failed = 0, []
-    for mid in ids:
-        try:
-            service.users().messages().trash(userId="me", id=mid).execute()
-            done += 1
-        except Exception as e:
-            if "insufficient" in str(e).lower() or "403" in str(e):
-                return _RELOGIN_HELP
-            failed.append(mid)
-    msg = (f"{done} mail Trash mein daal diye. Permanent delete nahi hue, "
-           f"30 din tak Trash se wapas mil sakte hain.")
-    if failed:
-        msg += f" {len(failed)} mail nahi ho paye: {', '.join(failed)}."
-    return msg
-
+        return ("Pehle analyze/preview karna padega. confirm=false se "
+                "total aur sender-wise count lo, user ko suna kar haan lo, "
+                "phir confirm=true karo. Bina preview delete nahi hoga.")
+    done = 0
+    try:
+        for i in range(0, len(ids), 1000):
+            chunk = ids[i:i+1000]
+            service.users().messages().batchModify(
+                userId="me", body={"ids": chunk,
+                                   "addLabelIds": ["TRASH"],
+                                   "removeLabelIds": ["INBOX"]}).execute()
+            done += len(chunk)
+    except Exception as e:
+        if "insufficient" in str(e).lower() or "403" in str(e):
+            return _RELOGIN_HELP
+        # fallback per-message trash for remaining
+        for mid in ids[done:]:
+            try:
+                service.users().messages().trash(
+                    userId="me", id=mid).execute()
+                done += 1
+            except Exception:
+                pass
+    try:
+        _PREVIEW_STATE.unlink(missing_ok=True)
+    except Exception:
+        pass
+    return (f"Sir, kul {done} mail Trash mein daal diye. Permanent delete "
+            f"nahi hue, 30 din tak Trash se wapas mil sakte hain.")
 
 def _untrash(service, parameters):
     ids = _parse_ids(parameters)
